@@ -65,8 +65,12 @@ pub fn native_writer_lock_protocol_status(codex_home: &Path) -> NativeWriterLock
 }
 
 fn open_coordination_file(codex_home: &Path) -> Result<File, GuardDeferReason> {
-    validate_local_directory(codex_home)
+    let codex_home = anchored_local_directory(codex_home)
         .map_err(|err| GuardDeferReason::UnsupportedEnvironment(err.to_string()))?;
+    open_coordination_file_at(&codex_home)
+}
+
+fn open_coordination_file_at(codex_home: &Path) -> Result<File, GuardDeferReason> {
     let directory = codex_home.join(LOCK_DIRECTORY);
     let open = || {
         validate_local_directory(&directory)?;
@@ -93,12 +97,14 @@ pub struct SessionWriterLocks(Option<RetentionMaintenanceLock>);
 
 impl SessionWriterLocks {
     pub fn acquire(home: &Path) -> Result<Self, GuardDeferReason> {
+        let home = anchored_local_directory(home)
+            .map_err(|err| GuardDeferReason::UnsupportedEnvironment(err.to_string()))?;
         match fs::symlink_metadata(home.join(LOCK_DIRECTORY)) {
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self(None)),
             Err(error) => Err(GuardDeferReason::WriterProtocolUnverified(
                 error.to_string(),
             )),
-            Ok(_) => Ok(Self(Some(acquire_coordination_lock(home)?))),
+            Ok(_) => Ok(Self(Some(acquire_coordination_lock(&home)?))),
         }
     }
 
@@ -111,7 +117,9 @@ impl SessionWriterLocks {
 }
 
 fn acquire_coordination_lock(home: &Path) -> Result<RetentionMaintenanceLock, GuardDeferReason> {
-    let coordination = open_coordination_file(home)?;
+    let home = anchored_local_directory(home)
+        .map_err(|err| GuardDeferReason::UnsupportedEnvironment(err.to_string()))?;
+    let coordination = open_coordination_file_at(&home)?;
     coordination
         .try_lock()
         .map_err(|err| GuardDeferReason::WriterLockBusy(format!("{COORDINATION_FILE}: {err}")))?;
@@ -228,7 +236,7 @@ pub fn check_global_codex_idle(
     codex_home: &Path,
     in_process_tasks_active: impl FnOnce() -> anyhow::Result<bool>,
 ) -> Result<(), GuardDeferReason> {
-    validate_local_directory(codex_home)
+    anchored_local_directory(codex_home)
         .map_err(|err| GuardDeferReason::UnsupportedEnvironment(err.to_string()))?;
     check_activity(
         checked_process_snapshot,
@@ -300,7 +308,7 @@ pub(crate) fn metadata_is_link(metadata: &Metadata) -> bool {
     metadata.file_type().is_symlink()
 }
 
-pub(crate) fn validate_local_directory(path: &Path) -> anyhow::Result<()> {
+fn validate_local_root(path: &Path) -> anyhow::Result<()> {
     ensure!(
         path.is_absolute() && !path.components().any(|part| part == Component::ParentDir),
         "expected an absolute native directory"
@@ -340,6 +348,11 @@ pub(crate) fn validate_local_directory(path: &Path) -> anyhow::Result<()> {
             "WSL is unsupported"
         );
     }
+    Ok(())
+}
+
+pub(crate) fn validate_local_directory(path: &Path) -> anyhow::Result<()> {
+    validate_local_root(path)?;
     for ancestor in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
         let metadata = fs::symlink_metadata(ancestor)
             .with_context(|| format!("cannot inspect directory {}", ancestor.display()))?;
@@ -376,6 +389,18 @@ pub(crate) fn validate_local_directory(path: &Path) -> anyhow::Result<()> {
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     anyhow::bail!("native filesystem validation is unsupported on this platform");
     Ok(())
+}
+
+/// `CODEX_HOME` is an entry root, not an entry below it: users may keep the
+/// configured path as a Junction or symlink and move the real directory to
+/// another local drive. Resolve that root before applying the strict
+/// no-link validation, while paths below the resolved root keep the same
+/// protection against links and reparse points.
+fn anchored_local_directory(path: &Path) -> anyhow::Result<PathBuf> {
+    validate_local_root(path)?;
+    let resolved = crate::codex_home::normalize_for_comparison(path);
+    validate_local_directory(&resolved)?;
+    Ok(resolved)
 }
 
 #[cfg(test)]
@@ -644,5 +669,69 @@ mod tests {
             ),
             Err(GuardDeferReason::UnsupportedEnvironment(_))
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn junction_home_is_trusted_but_a_linked_lock_directory_is_rejected() {
+        fn junction(link: &Path, target: &Path) {
+            let result = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(
+                    crate::paths::strip_verbatim_prefix(link)
+                        .components()
+                        .collect::<PathBuf>(),
+                )
+                .arg(
+                    crate::paths::strip_verbatim_prefix(target)
+                        .components()
+                        .collect::<PathBuf>(),
+                )
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+
+        let (_dir, root) = fixture();
+        let target_home = root.join("moved-home");
+        fs::create_dir(&target_home).unwrap();
+        let target_locks = native_lock_dir(&target_home);
+        assert!(target_locks.is_dir());
+        let profile = root.join("profile");
+        fs::create_dir(&profile).unwrap();
+        let linked_home = profile.join(".codex");
+        junction(&linked_home, &target_home);
+        assert_eq!(
+            native_writer_lock_protocol_status(&linked_home),
+            NativeWriterLockProtocolStatus::Verified
+        );
+
+        let linked_target = root.join("linked-locks");
+        fs::create_dir(&linked_target).unwrap();
+        let linked_lock_directory = native_lock_dir(&linked_target);
+        assert!(linked_lock_directory.is_dir());
+        let second_home_target = root.join("second-home");
+        fs::create_dir(&second_home_target).unwrap();
+        junction(
+            &second_home_target.join(LOCK_DIRECTORY),
+            &linked_lock_directory,
+        );
+        let second_profile = root.join("second-profile");
+        fs::create_dir(&second_profile).unwrap();
+        let second_linked_home = second_profile.join(".codex");
+        junction(&second_linked_home, &second_home_target);
+        let status = native_writer_lock_protocol_status(&second_linked_home);
+        assert!(
+            matches!(
+                status,
+                NativeWriterLockProtocolStatus::Unverified(ref reason)
+                    if reason.contains("linked or non-directory path")
+            ),
+            "CODEX_HOME 以下的链接不能被入口锚点放行：{status:?}"
+        );
     }
 }

@@ -2691,4 +2691,86 @@ mod history_base_delete_guard_tests {
         assert_eq!(unreferenced.status, DeleteStatus::LocalDeleted);
         assert!(!standalone_path.exists(), "无引用的对照会话应正常删除");
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn local_delete_and_undo_accept_a_junction_codex_home() {
+        fn junction(link: &Path, target: &Path) {
+            let result = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(
+                    codex_plus_core::paths::strip_verbatim_prefix(link)
+                        .components()
+                        .collect::<PathBuf>(),
+                )
+                .arg(
+                    codex_plus_core::paths::strip_verbatim_prefix(target)
+                        .components()
+                        .collect::<PathBuf>(),
+                )
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        fs::create_dir(&profile).unwrap();
+        let target_home = temp.path().join("codex-home");
+        let sessions = target_home.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let lock_dir = target_home.join("thread-writer-locks");
+        fs::create_dir(&lock_dir).unwrap();
+        fs::File::create(lock_dir.join(".coordination.lock")).unwrap();
+
+        let home = profile.join(".codex");
+        junction(&home, &target_home);
+        let db_path = home.join("state_5.sqlite");
+        let db = create_threads_db(&db_path);
+        let id = "00000000-0000-4000-8000-000000000f01";
+        let rollout = home.join(format!("sessions/rollout-{id}.jsonl"));
+        write_meta(&rollout, json!({"id": id}));
+        db.execute(
+            "INSERT INTO threads (id, rollout_path) VALUES (?1, ?2)",
+            [id, rollout.to_str().unwrap()],
+        )
+        .unwrap();
+        drop(db);
+
+        let adapter = SQLiteStorageAdapter::new(
+            db_path.clone(),
+            BackupStore::new(temp.path().join("backups")),
+        )
+        .with_codex_home(&home);
+
+        let deleted = adapter.delete_local(&SessionRef::new(id, "junction").unwrap());
+        assert_eq!(
+            deleted.status,
+            DeleteStatus::LocalDeleted,
+            "junction CODEX_HOME 应允许本地删除：{}",
+            deleted.message
+        );
+        assert!(!rollout.exists());
+        let token = deleted.undo_token.expect("删除应生成撤销令牌");
+
+        let undone = adapter.undo(&token);
+        assert_eq!(
+            undone.status,
+            DeleteStatus::Undone,
+            "junction CODEX_HOME 应允许撤销删除：{}",
+            undone.message
+        );
+        let db = Connection::open(db_path).unwrap();
+        let restored: i64 = db
+            .query_row("SELECT COUNT(*) FROM threads WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(restored, 1);
+        assert!(rollout.exists());
+    }
 }
